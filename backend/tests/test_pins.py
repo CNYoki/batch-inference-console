@@ -314,3 +314,43 @@ async def test_admin_reorders_queue(admin_client: AsyncClient, rq: JobQueue, mod
         assert (await user_client.post("/api/jobs/queue/reorder",
                                        json={"job_ids": [ids[0]]})).status_code == 403
         assert (await user_client.post(f"/api/jobs/{ids[0]}/pin")).status_code == 403
+
+
+# --------------------------------------------------------------------------- #
+# 库里运行中、但没有 worker 持有的任务
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_recover_orphans_requeues_or_applies_signal(rq: JobQueue, models):
+    from app.db import session_scope
+    from app.models import Job, JobStatus
+    from app.services.orphans import recover_orphans
+
+    m1, _, uid = models
+    old = datetime.now(UTC) - timedelta(minutes=10)
+    stuck = await _job(m1, uid, "stuck", status=JobStatus.running, worker_id="w-alive")
+    canceled = await _job(m1, uid, "canceled", status=JobStatus.running, worker_id="w-alive")
+    held = await _job(m1, uid, "held", status=JobStatus.running, worker_id="w-alive")
+    fresh = await _job(m1, uid, "fresh", status=JobStatus.running, worker_id="w-alive")
+    for jid in (stuck, canceled, held):
+        await _set(jid, updated_at=old, run_started_at=old)
+    await rq.signal(canceled, "cancel")
+    await rq.enqueue(held)
+    assert await rq.claim_job(held, "w-alive") == CLAIM_OK
+
+    async with session_scope() as db:
+        recovered = await recover_orphans(db, rq, grace_seconds=60)
+    assert sorted(recovered) == sorted([stuck, canceled])
+
+    async with session_scope() as db:
+        s = await db.get(Job, stuck)
+        c = await db.get(Job, canceled)
+        h = await db.get(Job, held)
+        f = await db.get(Job, fresh)
+        assert s.status == JobStatus.queued and s.worker_id is None and s.run_started_at is None
+        assert s.run_seconds > 0
+        assert c.status == JobStatus.canceled and c.finished_at is not None
+        assert h.status == JobStatus.running   # 还有租约：worker 正在跑
+        assert f.status == JobStatus.running   # 刚写过库：在宽限期内
+    assert await rq.is_queued(stuck)
+    assert not await rq.is_queued(canceled)
+    assert await rq.get_signal(canceled) is None

@@ -838,18 +838,22 @@ async def move_jobs_to_project(payload: JobBatchProject, user: CurrentUser, db: 
     return JobBatchProjectOut(updated=len(jobs))
 
 
-async def _worker_gone(worker_id: str | None) -> bool:
-    """任务名下的 worker 是否已经没了心跳（被强杀、OOM、宕机）。
+async def _worker_gone(job: Job) -> bool:
+    """运行中的任务是否已经没有 worker 在跑：名下的 worker 没了心跳（被强杀、OOM、宕机），
+    或者 worker 还活着、但手里早就没有这个任务了（Redis 里没有它的租约，
+    例如任务出异常时落库也失败了，worker 释放了租约，库里却还停在 running）。
 
     这种任务没有谁会响应暂停/取消信号，只能由接口直接落状态，否则会永远卡在「运行中」。
     Redis 读不到时按「还活着」处理 —— 宁可让用户过会儿再点，也不能把正在跑的任务误改掉。
     """
-    if not worker_id:
+    if not job.worker_id:
         return True
     try:
-        last_seen = await queue.worker_last_seen(worker_id)
+        if not await queue.has_lease(job.id):
+            return True
+        last_seen = await queue.worker_last_seen(job.worker_id)
     except Exception as exc:  # noqa: BLE001
-        log.warning("读取 worker %s 心跳失败: %s", worker_id, exc)
+        log.warning("读取任务 %s 的租约 / worker %s 心跳失败: %s", job.id, job.worker_id, exc)
         return False
     return last_seen is None or time.time() - last_seen >= WORKER_STALE_SECONDS
 
@@ -876,7 +880,7 @@ async def cancel_job(job_id: str, user: CurrentUser, db: DB) -> JobOut:
     job = await _get_job_or_404(db, user, job_id)
     if job.status in TERMINAL_STATUSES:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "任务已结束，无法取消")
-    orphaned = job.status == JobStatus.running and await _worker_gone(job.worker_id)
+    orphaned = job.status == JobStatus.running and await _worker_gone(job)
 
     await queue.signal(job.id, "cancel")
     await queue.remove(job.id)
@@ -902,7 +906,7 @@ async def _pause(job: Job, db: DB) -> bool:
 
     返回 True 表示已直接落成暂停；False 表示发了信号、要等 worker 自己收尾。
     """
-    orphaned = job.status == JobStatus.running and await _worker_gone(job.worker_id)
+    orphaned = job.status == JobStatus.running and await _worker_gone(job)
 
     await queue.signal(job.id, "pause")
     await queue.remove(job.id)

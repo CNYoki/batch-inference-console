@@ -293,6 +293,9 @@ class JobQueue:
         """是否有 worker 正持有它（含刚领到、还没来得及改库状态的）。"""
         return await self.redis.zscore(self.k_lease, job_id) is not None
 
+    async def is_queued(self, job_id: str) -> bool:
+        return await self.redis.zscore(self.k_queue, job_id) is not None
+
     async def renew_lease(self, job_id: str, lease_seconds: int | None = None) -> None:
         lease = lease_seconds or settings.job_lease_seconds
         await self.redis.zadd(self.k_lease, {job_id: time.time() + lease})

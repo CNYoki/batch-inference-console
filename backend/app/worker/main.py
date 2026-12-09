@@ -21,6 +21,7 @@ from ..models import JobStatus
 from ..services import billing
 from ..services.fair_queue import compute_shares, job_owners, rebalance
 from ..services.model_limits import job_limit_for, job_model_names
+from ..services.orphans import recover_orphans
 from ..services.pins import pinned_models, requeue_preempted
 from ..services.queue import CLAIM_BLOCKED, CLAIM_OK, queue
 from ..services.retention import sweep
@@ -316,7 +317,7 @@ class Worker:
                 log.warning("普惠队列巡检失败: %s", exc)
 
     async def _reaper_loop(self) -> None:
-        """回收租约过期的任务，并清掉心跳早已停止的 worker 记录（持有者进程崩溃/被杀）。"""
+        """回收租约过期的任务、库里运行中却无人持有的任务，并清掉心跳早已停止的 worker 记录。"""
         while True:
             await asyncio.sleep(REAP_SECONDS)
             try:
@@ -325,6 +326,16 @@ class Worker:
                     log.warning("回收超时任务并重新入队: %s", revived)
             except Exception as exc:  # noqa: BLE001
                 log.warning("租约回收失败: %s", exc)
+            try:
+                if await queue.acquire_lock("orphans", ttl=int(REAP_SECONDS) - 5):
+                    async with session_scope() as db:
+                        recovered = await recover_orphans(
+                            db, queue, grace_seconds=3 * settings.job_lease_seconds,
+                        )
+                    if recovered:
+                        log.warning("回收库里运行中、但无人持有的任务: %s", recovered)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("回收无人持有的任务失败: %s", exc)
             try:
                 purged = await queue.purge_dead_workers(DEAD_WORKER_SECONDS)
                 if purged:
